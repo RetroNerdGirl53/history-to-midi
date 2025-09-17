@@ -2,127 +2,69 @@
 
 import argparse
 import os
-import sqlite3
-import shutil
-import platform
 from urllib.parse import urlparse
 from midiutil import MIDIFile
 from datetime import datetime
+import random
+import time
+from music_theory import get_scale_notes, quantize_pitch, SCALE_INTERVALS
 
-# --- Configuration ---
-# You can adjust these parameters to change the musical output
+# --- Musical Configuration ---
+ALLOWED_DURATIONS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4] # In beats (16th, 8th, dotted 8th, quarter, etc.)
+
+# --- Technical Configuration ---
 NOTE_MAPPING_RANGE = (48, 84)  # MIDI notes C3 to C6
 DEFAULT_BPM = 120
+DEFAULT_KEY = 'C'
+DEFAULT_SCALE = 'major_pentatonic'
 VELOCITY_BASE = 80 # Base note velocity
 VELOCITY_MODULATION = 20 # How much visit count affects velocity
 OUTPUT_FILENAME = "browser_history.mid"
 
-def get_history_path(browser):
+def fetch_history_from_file(filename):
     """
-    Gets the path to the browser history SQLite database file.
-    
-    Args:
-        browser (str): The name of the browser ('chrome' or 'firefox').
-
-    Returns:
-        str: The full path to the history file.
-        
-    Raises:
-        ValueError: If the browser is not supported.
-        FileNotFoundError: If the history file cannot be found.
-    """
-    system = platform.system()
-    if browser == 'chrome':
-        if system == 'Darwin':  # macOS
-            path = os.path.expanduser('~/Library/Application Support/Google/Chrome/Default/History')
-        elif system == 'Windows':
-            path = os.path.expanduser('~\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\History')
-        elif system == 'Linux':
-            path = os.path.expanduser('~/.config/google-chrome/Default/History')
-        else:
-            raise NotImplementedError(f"Unsupported OS for Chrome: {system}")
-    elif browser == 'firefox':
-        # Firefox history is in a 'places.sqlite' file within a profile folder.
-        # This finds the most recently modified profile.
-        if system == 'Darwin':
-            base_path = os.path.expanduser('~/Library/Application Support/Firefox/Profiles/')
-        elif system == 'Windows':
-            base_path = os.path.expanduser('~\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\')
-        elif system == 'Linux':
-            base_path = os.path.expanduser('~/.mozilla/firefox/')
-        else:
-            raise NotImplementedError(f"Unsupported OS for Firefox: {system}")
-
-        profiles = [d for d in os.listdir(base_path) if os.path.isdir(os.path.join(base_path, d))]
-        latest_profile = max(profiles, key=lambda p: os.path.getmtime(os.path.join(base_path, p)))
-        path = os.path.join(base_path, latest_profile, 'places.sqlite')
-    else:
-        raise ValueError("Unsupported browser. Please choose 'chrome' or 'firefox'.")
-
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"History file not found at: {path}")
-        
-    return path
-
-def fetch_history_data(db_path, browser):
-    """
-    Fetches browsing history from the SQLite database.
-    Copies the file first to avoid database lock errors.
+    Fetches browsing history from a text file (one URL per line).
+    Generates synthetic timestamps and visit counts for demonstration.
 
     Args:
-        db_path (str): Path to the history database.
-        browser (str): The name of the browser.
+        filename (str): The path to the input text file.
 
     Returns:
         list: A list of tuples, where each tuple contains (visit_time, url, visit_count).
     """
-    # Create a temporary copy to avoid the "database is locked" error
-    temp_db_path = "temp_history.sqlite"
-    shutil.copy2(db_path, temp_db_path)
+    if not os.path.exists(filename):
+        raise FileNotFoundError(f"Input file not found: {filename}")
+
+    history_data = []
+    current_time = time.time() # Start from now
     
-    conn = sqlite3.connect(temp_db_path)
-    cursor = conn.cursor()
+    with open(filename, 'r') as f:
+        urls = f.readlines()
 
-    # The query differs slightly between Chrome and Firefox
-    if browser == 'chrome':
-        # Chrome uses microseconds since 1601-01-01
-        query = """
-            SELECT
-                (visits.visit_time / 1000000) - 11644473600 AS visit_unix_time,
-                urls.url,
-                urls.visit_count
-            FROM urls
-            JOIN visits ON urls.id = visits.url
-            ORDER BY visit_unix_time ASC;
-        """
-    else: # firefox
-        # Firefox uses microseconds since 1970-01-01 (Unix epoch)
-        query = """
-            SELECT
-                moz_historyvisits.visit_date / 1000000 AS visit_unix_time,
-                moz_places.url,
-                moz_places.visit_count
-            FROM moz_places
-            JOIN moz_historyvisits ON moz_places.id = moz_historyvisits.place_id
-            ORDER BY visit_unix_time ASC;
-        """
+    for i, url in enumerate(urls):
+        url = url.strip()
+        if not url:
+            continue
+
+        # Simulate timestamps: each event is 1 to 10 seconds after the last
+        visit_time = current_time + (i * random.randint(1, 10))
+
+        # Simulate visit counts: random number between 1 and 50
+        visit_count = random.randint(1, 50)
+
+        history_data.append((visit_time, url, visit_count))
         
-    try:
-        cursor.execute(query)
-        history_data = cursor.fetchall()
-    finally:
-        conn.close()
-        os.remove(temp_db_path) # Clean up the temporary file
-
     return history_data
 
-def map_data_to_midi(history_data, bpm):
+
+def map_data_to_midi(history_data, bpm, scale_notes):
     """
     Maps browsing history data to a 4-voice MIDI sequence.
 
     Args:
         history_data (list): The list of (timestamp, url, visit_count) tuples.
         bpm (int): Beats per minute for the sequence.
+        scale_notes (list): A list of allowed MIDI notes for quantization.
 
     Returns:
         MIDIFile: A MIDIFile object ready to be written to a file.
@@ -138,7 +80,11 @@ def map_data_to_midi(history_data, bpm):
         print("No history data to process.")
         return midi_file
 
-    last_time = history_data[0][0]
+    # Sort by timestamp to ensure chronological processing
+    history_data.sort(key=lambda x: x[0])
+
+    first_event_time = history_data[0][0]
+    last_time = first_event_time
     
     # Normalize visit counts for velocity mapping
     max_visit_count = max(item[2] for item in history_data) if history_data else 1
@@ -158,22 +104,31 @@ def map_data_to_midi(history_data, bpm):
         voice_index = hash(domain) % num_voices
 
         # 2. Determine Pitch based on URL components
-        # Hash of the domain sets the base note, path length shifts it
         note_range_size = NOTE_MAPPING_RANGE[1] - NOTE_MAPPING_RANGE[0]
         base_note = NOTE_MAPPING_RANGE[0] + (abs(hash(domain)) % (note_range_size // 2))
         path_shift = len(path) % 12 # Chromatic shift based on path length
         pitch = base_note + path_shift
         
-        # Ensure pitch is within the desired range
         pitch = max(NOTE_MAPPING_RANGE[0], min(NOTE_MAPPING_RANGE[1], pitch))
 
+        # Quantize the pitch to the selected scale
+        pitch = quantize_pitch(pitch, scale_notes)
+
         # 3. Determine Start Time and Duration based on timestamps
+        time_since_first_event = timestamp - first_event_time
         time_delta = timestamp - last_time
-        start_time = timestamp - history_data[0][0] # Time since the first event
         
-        # Convert time delta to musical beats
-        # Let's say a 10-second gap is a whole note (4 beats)
-        duration = max(0.25, min(4.0, time_delta / 2.5)) # Duration in beats
+        # Convert time delta to musical time (beats)
+        time_to_beats = (bpm / 60) * 0.5 # Speed up the timeline a bit
+
+        # Quantize Start Time to the nearest 16th note
+        raw_start_beat = (timestamp - first_event_time) * time_to_beats
+        start_beat = round(raw_start_beat * 4) / 4
+
+        # Quantize Duration to the nearest allowed musical duration
+        raw_duration_beats = time_delta * time_to_beats
+        duration_beats = min(ALLOWED_DURATIONS, key=lambda x: abs(x - raw_duration_beats))
+
 
         # 4. Determine Velocity (loudness) based on visit count
         normalized_visits = visit_count / max_visit_count
@@ -185,8 +140,8 @@ def map_data_to_midi(history_data, bpm):
             track=voice_index,
             channel=0,
             pitch=pitch,
-            time=start_time,
-            duration=duration,
+            time=start_beat,
+            duration=duration_beats,
             volume=velocity
         )
         
@@ -197,14 +152,12 @@ def map_data_to_midi(history_data, bpm):
 def main():
     """Main function to parse arguments and run the script."""
     parser = argparse.ArgumentParser(
-        description="Convert browser history into a polyphonic MIDI sequence.",
+        description="Convert a file of URLs into a polyphonic MIDI sequence.",
         formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument(
-        '--browser',
-        required=True,
-        choices=['chrome', 'firefox'],
-        help="Specify the browser whose history you want to use."
+        'input_file',
+        help="Path to a text file containing one URL per line."
     )
     parser.add_argument(
         '--bpm',
@@ -212,24 +165,36 @@ def main():
         default=DEFAULT_BPM,
         help=f"Set the tempo in beats per minute (BPM). Default is {DEFAULT_BPM}."
     )
+    parser.add_argument(
+        '--key',
+        type=str,
+        default=DEFAULT_KEY,
+        help=f"Set the musical key (e.g., C, G#, Bb). Default is {DEFAULT_KEY}."
+    )
+    parser.add_argument(
+        '--scale',
+        choices=SCALE_INTERVALS.keys(),
+        default=DEFAULT_SCALE,
+        help=f"Set the musical scale. Default is {DEFAULT_SCALE}."
+    )
     args = parser.parse_args()
 
-    print(f"Starting process for {args.browser} at {args.bpm} BPM...")
+    print(f"Starting process for {args.input_file}")
+    print(f"Key: {args.key}, Scale: {args.scale}, BPM: {args.bpm}")
 
     try:
-        # Step 1: Find the history file
-        print("Locating browser history file...")
-        history_db_path = get_history_path(args.browser)
-        print(f"Found history at: {history_db_path}")
+        # Step 1: Generate the scale notes based on user input
+        print("Generating musical scale...")
+        scale_notes = get_scale_notes(args.key, args.scale, num_octaves=8)
 
-        # Step 2: Fetch the data
-        print("Fetching history data (this may take a moment)...")
-        history_data = fetch_history_data(history_db_path, args.browser)
+        # Step 2: Fetch the data from the file
+        print("Fetching history data from file...")
+        history_data = fetch_history_from_file(args.input_file)
         print(f"Found {len(history_data)} history entries.")
 
         # Step 3: Map data to MIDI
         print("Composing MIDI sequence...")
-        midi_sequence = map_data_to_midi(history_data, args.bpm)
+        midi_sequence = map_data_to_midi(history_data, args.bpm, scale_notes)
 
         # Step 4: Write the MIDI file
         with open(OUTPUT_FILENAME, "wb") as output_file:
